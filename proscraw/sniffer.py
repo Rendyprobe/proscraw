@@ -28,6 +28,12 @@ def sanitize_filename(name: str) -> str:
 
 
 VIDEO_EXTS = (".mp4", ".m4v", ".webm", ".mov", ".avi", ".mkv")
+MIN_BYTES_VALID_VIDEO = 1_000_000  # 1MB guard to avoid tiny/blocked downloads
+
+
+def is_audio_only_m3u8(url: str) -> bool:
+    lower = url.lower()
+    return "index-v1-a1" in lower or "audio" in lower
 
 AGE_CONFIRM_SELECTORS = [
     "button:has-text('Yes')",
@@ -138,6 +144,40 @@ def wait_until_playing(page: Page, attempts: int = 5, timeout_ms: int = 4000) ->
             except Exception:
                 pass
             page.wait_for_timeout(300)
+
+
+def get_page_video_duration_seconds(page: Page) -> Optional[float]:
+    """Coba baca durasi video dari meta atau elemen video (detik)."""
+    try:
+        dur = page.evaluate(
+            """
+() => {
+  // meta duration (ISO 8601)
+  const meta = document.querySelector('meta[itemprop="duration"]');
+  if (meta && meta.content) {
+    const c = meta.content;
+    const match = /PT(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+(?:\\.\\d+)?)S)?/.exec(c);
+    if (match) {
+      const h = Number(match[1] || 0);
+      const m = Number(match[2] || 0);
+      const s = Number(match[3] || 0);
+      return h * 3600 + m * 60 + s;
+    }
+  }
+  const v = document.querySelector('video');
+  if (v && v.duration && isFinite(v.duration)) return Number(v.duration);
+  return null;
+}
+"""
+        )
+        if dur is None:
+            return None
+        try:
+            return float(dur)
+        except Exception:
+            return None
+    except Exception:
+        return None
 
 
 def handle_age_gate(page: Page) -> None:
@@ -253,10 +293,19 @@ def fetch_and_save(url: str, title: str, headers: Optional[Dict[str, str]] = Non
             print(f"[sniff] lewati URL non-video utama: {url}")
             return False
         target = DOWNLOAD_DIR / f"{title}{ext}"
+        total = 0
         with target.open("wb") as f:
             for chunk in resp.iter_content(chunk_size=1024 * 1024):
                 if chunk:
+                    total += len(chunk)
                     f.write(chunk)
+        if total < MIN_BYTES_VALID_VIDEO:
+            try:
+                target.unlink(missing_ok=True)
+            except Exception:
+                pass
+            print(f"[sniff] gagal download: ukuran terlalu kecil ({total} bytes)")
+            return False
         print(f"[sniff] download -> {target}")
         return True
     except Exception as err:
@@ -294,20 +343,63 @@ def download_m3u8(url: str, title: str, headers: Optional[Dict[str, str]] = None
     Unduh m3u8 via ffmpeg (harus terinstal di PATH). Sertakan header UA/Referer/Cookie bila perlu.
     """
     target = DOWNLOAD_DIR / f"{title}.mp4"
-    cmd = ["ffmpeg", "-y"]
+    if is_audio_only_m3u8(url):
+        print(f"[sniff] skip m3u8 audio-only: {url}")
+        return False
+    if target.exists() and target.stat().st_size > MIN_BYTES_VALID_VIDEO:
+        print(f"[sniff] skip m3u8, sudah ada: {target}")
+        return True
+    cmd = [
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-allowed_extensions",
+        "ALL",
+        "-protocol_whitelist",
+        "file,http,https,tcp,tls,crypto",
+        "-y",
+    ]
+    ua = None
+    ref = None
+    cookie = None
     if headers:
         header_lines = []
         for k, v in headers.items():
+            if k.lower() == "user-agent":
+                ua = v
+            elif k.lower() == "referer":
+                ref = v
+            elif k.lower() == "cookie":
+                cookie = v
             header_lines.append(f"{k}: {v}")
         if header_lines:
-            cmd += ["-headers", "\\r\\n".join(header_lines)]
+            cmd += ["-headers", "\r\n".join(header_lines)]
+    if ua:
+        cmd += ["-user_agent", ua]
+    if ref:
+        cmd += ["-referer", ref]
+    if cookie:
+        cmd += ["-cookies", cookie]
     cmd += ["-i", url, "-c", "copy", str(target)]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if result.returncode == 0:
-            print(f"[sniff] download m3u8 -> {target}")
-            return True
-        print(f"[sniff] ffmpeg gagal: {result.stderr[:400]}")
+            try:
+                size = target.stat().st_size
+            except Exception:
+                size = 0
+            if size >= MIN_BYTES_VALID_VIDEO:
+                print(f"[sniff] download m3u8 -> {target}")
+                return True
+            try:
+                target.unlink(missing_ok=True)
+            except Exception:
+                pass
+            print(f"[sniff] ffmpeg output terlalu kecil ({size} bytes)")
+            return False
+        err_snippet = result.stderr.strip().splitlines()
+        err_msg = err_snippet[0] if err_snippet else result.stderr[:200]
+        print(f"[sniff] ffmpeg gagal: {err_msg}")
     except FileNotFoundError:
         print("[sniff] ffmpeg tidak ditemukan di PATH, install ffmpeg untuk unduh m3u8.")
     except subprocess.TimeoutExpired:
@@ -432,6 +524,19 @@ def find_next_recommendation(page: Page, seen: Set[str]) -> Optional[str]:
 
 def collect_list_video_links(page: Page) -> List[str]:
     """Ambil semua link video di sebuah halaman list (pakai RECOMMENDATION_SELECTORS)."""
+    # scroll untuk memicu lazy-load
+    try:
+        page.evaluate(
+            """
+() => {
+  const total = document.body.scrollHeight;
+  window.scrollTo({top: total, behavior: 'smooth'});
+}
+"""
+        )
+        page.wait_for_timeout(800)
+    except Exception:
+        pass
     links: List[str] = []
     for sel in RECOMMENDATION_SELECTORS:
         try:
@@ -558,6 +663,42 @@ def find_next_list_page(page: Page, current_url: str) -> Optional[str]:
             best_url = cand
     if best_url:
         return best_url
+
+    # fallback: konstruksi URL page berikutnya
+    next_num = current_page_num + 1
+    parsed = urlparse(current_url)
+    qs_items = []
+    if parsed.query:
+        qs_items = [p.split("=", 1) if "=" in p else [p, ""] for p in parsed.query.split("&") if p]
+    replaced = False
+    for item in qs_items:
+        if item[0] in ("page", "p"):
+            item[1] = str(next_num)
+            replaced = True
+    if not replaced:
+        qs_items.append(["page", str(next_num)])
+    new_query = "&".join(f"{k}={v}" if v else k for k, v in qs_items)
+    if "/page/" in parsed.path:
+        parts = [p for p in parsed.path.split("/") if p]
+        new_parts = []
+        skip_next = False
+        for idx, part in enumerate(parts):
+            if skip_next:
+                skip_next = False
+                continue
+            if part == "page":
+                new_parts.append("page")
+                new_parts.append(str(next_num))
+                skip_next = True
+            else:
+                new_parts.append(part)
+        if not skip_next and "page" not in new_parts:
+            new_parts.extend(["page", str(next_num)])
+        new_path = "/" + "/".join(new_parts)
+    else:
+        new_path = parsed.path
+    bumped = parsed._replace(path=new_path, query=new_query)
+    return bumped.geturl()
 
     # fallback terakhir: teks "next" dll
     try:
@@ -703,6 +844,18 @@ class SniffRunner:
             page.wait_for_selector("video", timeout=15_000)
         except Exception:
             pass
+        try:
+            title = sanitize_filename(page.title())
+        except Exception:
+            title = "video"
+        # Skip jika durasi >20 menit
+        dur = get_page_video_duration_seconds(page)
+        if dur and dur > 20 * 60:
+            print(f"[sniff] skip video durasi >20 menit ({dur:.1f}s): {title}")
+            self.downloaded += 1
+            self.completed_titles.add(title)
+            self._cleanup_segments_for_title(title)
+            return
         handle_age_gate(page)
         ensure_video_playing(page)
         wait_until_playing(page, attempts=6, timeout_ms=5000)
@@ -737,11 +890,14 @@ class SniffRunner:
                 continue
             self.tried_urls.add(media_url)
             if media_url.lower().endswith(".m3u8"):
+                if is_audio_only_m3u8(media_url):
+                    continue
                 try:
                     title = sanitize_filename(page.title())
                 except Exception:
                     title = "video"
-                if download_m3u8(media_url, title):
+                headers = build_headers(page)
+                if download_m3u8(media_url, title, headers=headers):
                     self.downloaded += 1
                     self.completed_titles.add(title)
                     self._cleanup_segments_for_title(title)
@@ -889,6 +1045,10 @@ class SniffRunner:
             return
         if url in self.tried_urls:
             return
+        if is_ts and ("phncdn.com" in url or "phncdn.net" in url):
+            return
+        if is_m3u8 and is_audio_only_m3u8(url):
+            return
         # skip preview kecil untuk mp4; m3u8/ts sering memang kecil jadi jangan disaring
         try:
             cl = int(response.headers.get("content-length", "0"))
@@ -903,11 +1063,12 @@ class SniffRunner:
             self.last_title = title
         except Exception:
             pass
-        if is_ts and title in self.completed_titles:
+        if title in self.completed_titles:
             return
         try:
+            headers = build_headers(page)
             if is_m3u8:
-                if download_m3u8(url, title):
+                if download_m3u8(url, title, headers=headers):
                     self.downloaded += 1
                     self.completed_titles.add(title)
                     self._cleanup_segments_for_title(title)
