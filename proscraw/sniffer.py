@@ -455,17 +455,81 @@ NEXT_PAGE_SELECTORS = [
 ]
 
 
+def _extract_page_number(url: str) -> int:
+    """
+    Ambil nomor halaman dari path (/page/2) atau query (?page=2).
+    Jika tidak ada, default 1.
+    """
+    parsed = urlparse(url)
+    # path: .../page/2
+    parts = [p for p in parsed.path.split("/") if p]
+    for i, part in enumerate(parts):
+        if part == "page" and i + 1 < len(parts):
+            try:
+                return int(parts[i + 1])
+            except Exception:
+                continue
+    # query: page=2 atau p=2
+    qs = parsed.query
+    for key in ["page", "p"]:
+        for segment in qs.split("&"):
+            if "=" in segment:
+                k, v = segment.split("=", 1)
+                if k == key:
+                    try:
+                        return int(v)
+                    except Exception:
+                        continue
+    return 1
+
+
 def find_next_list_page(page: Page, current_url: str) -> Optional[str]:
     """Cari link halaman berikutnya pada halaman list."""
+    current_page_num = _extract_page_number(current_url)
+    candidates: List[str] = []
+    # kandidat dari selector "next"
     for sel in NEXT_PAGE_SELECTORS:
         try:
             for el in page.query_selector_all(sel):
                 href = el.get_attribute("href")
                 if href:
-                    return normalize_link(href, current_url)
+                    candidates.append(normalize_link(href, current_url))
         except Exception:
             continue
-    # fallback cari anchor dengan teks next/berikut
+    # fallback: semua anchor, cari page num > current
+    try:
+        hrefs = page.evaluate(
+            """
+() => Array.from(document.querySelectorAll('a'))
+  .map(a => a.getAttribute('href'))
+  .filter(Boolean);
+"""
+        )
+        if isinstance(hrefs, list):
+            for h in hrefs:
+                try:
+                    candidates.append(normalize_link(h, current_url))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+    best_url = None
+    best_page = None
+    for cand in candidates:
+        try:
+            num = _extract_page_number(cand)
+        except Exception:
+            continue
+        if num <= current_page_num:
+            continue
+        if best_page is None or num < best_page:
+            best_page = num
+            best_url = cand
+    if best_url:
+        return best_url
+
+    # fallback terakhir: teks "next" dll
     try:
         anchors = page.query_selector_all("a")
     except Exception:
@@ -519,6 +583,11 @@ class SniffRunner:
         with sync_playwright() as p:
             browser, context = self._launch(p)
             page = context.new_page()
+            try:
+                page.set_default_navigation_timeout(120_000)
+                page.set_default_timeout(120_000)
+            except Exception:
+                pass
             page.on("response", lambda resp: self._handle_response(resp, page))
             list_url = self.start_url
             seen_list: Set[str] = set()
@@ -533,9 +602,9 @@ class SniffRunner:
                 seen_list.add(list_url)
                 print(f"[sniff] buka halaman list: {list_url}")
                 try:
-                    page.goto(list_url, wait_until="networkidle")
+                    page.goto(list_url, wait_until="domcontentloaded")
                 except PlaywrightTimeoutError:
-                    print("[sniff] timeout membuka halaman list, lanjutkan")
+                    print("[sniff] timeout membuka halaman list, lanjutkan proses dengan halaman partial")
                 except Exception as err:
                     print(f"[sniff] gagal buka halaman list: {err}")
                     break
@@ -562,10 +631,9 @@ class SniffRunner:
                         seen_videos.add(video_url)
                         print(f"[sniff] buka video: {video_url}")
                         try:
-                            page.goto(video_url, wait_until="networkidle")
+                            page.goto(video_url, wait_until="domcontentloaded")
                         except PlaywrightTimeoutError:
-                            print("[sniff] timeout membuka video, lanjut ke berikutnya")
-                            continue
+                            print("[sniff] timeout membuka video, lanjutkan pakai halaman partial")
                         except Exception as err:
                             print(f"[sniff] gagal buka video: {err}")
                             continue
@@ -598,10 +666,11 @@ class SniffRunner:
 
     def _process_video_page(self, page: Page) -> None:
         try:
-            page.wait_for_load_state("domcontentloaded", timeout=3000)
+            page.wait_for_load_state("domcontentloaded", timeout=10_000)
         except Exception:
             pass
         handle_age_gate(page)
+        ensure_video_playing(page)
         ensure_video_playing(page)
         ensure_video_playing(page)
         # Pornhub mediaDefinitions
