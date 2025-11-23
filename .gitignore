@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+hasil/
+downloaded.json
+playwright-report/
+test-results/
