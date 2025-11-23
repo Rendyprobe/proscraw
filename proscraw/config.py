@@ -1,7 +1,8 @@
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DOWNLOAD_DIR = BASE_DIR / "hasil"
+# Simpan hasil di luar repo, ke R:\.Z
+DOWNLOAD_DIR = Path(r"R:\.Z")
 STATE_FILE = BASE_DIR / "downloaded.json"
 
 DEFAULT_MAX_VIDEOS = 5

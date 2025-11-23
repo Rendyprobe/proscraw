@@ -110,6 +110,36 @@ def ensure_video_playing(page: Page) -> None:
             pass
 
 
+def wait_until_playing(page: Page, attempts: int = 5, timeout_ms: int = 4000) -> None:
+    """
+    Pastikan video benar-benar playing dengan beberapa percobaan dan wait_for_function.
+    """
+    for _ in range(attempts):
+        ensure_video_playing(page)
+        try:
+            page.wait_for_function(
+                "() => { const v = document.querySelector('video'); return v && !v.paused && !v.ended; }",
+                timeout=timeout_ms,
+            )
+            return
+        except Exception:
+            try:
+                page.evaluate(
+                    """
+() => {
+  const v = document.querySelector('video');
+  if (!v) return false;
+  v.muted = true;
+  v.play && v.play();
+  return true;
+}
+"""
+                )
+            except Exception:
+                pass
+            page.wait_for_timeout(300)
+
+
 def handle_age_gate(page: Page) -> None:
     """Klik popup umur kalau muncul (main frame + iframe)."""
     labels = [
@@ -669,10 +699,13 @@ class SniffRunner:
             page.wait_for_load_state("domcontentloaded", timeout=10_000)
         except Exception:
             pass
+        try:
+            page.wait_for_selector("video", timeout=15_000)
+        except Exception:
+            pass
         handle_age_gate(page)
         ensure_video_playing(page)
-        ensure_video_playing(page)
-        ensure_video_playing(page)
+        wait_until_playing(page, attempts=6, timeout_ms=5000)
         # Pornhub mediaDefinitions
         if "pornhub.com" in (urlparse(page.url).netloc or ""):
             sources = extract_pornhub_sources(page)
